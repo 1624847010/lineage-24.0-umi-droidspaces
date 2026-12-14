@@ -97,7 +97,7 @@ jobs:
             git apply "$RUNNER_TEMP/xt_qtaguid.patch"
           fi
 
-          # Keep the stock scheduler and cgroup controller layout.
+          # Keep the stock scheduler, cgroup and network layouts used by vendor modules.
           cat > "$RUNNER_TEMP/abi.config" <<'EOF'
           # CONFIG_LOCALVERSION_AUTO is not set
           # CONFIG_CFS_BANDWIDTH is not set
@@ -105,6 +105,11 @@ jobs:
           # CONFIG_CGROUP_DEVICE is not set
           # CONFIG_CGROUP_NET_PRIO is not set
           # CONFIG_USER_NS is not set
+          # CONFIG_BRIDGE_NETFILTER is not set
+          # CONFIG_NF_TABLES is not set
+          # CONFIG_IP6_NF_NAT is not set
+          # CONFIG_IP6_NF_TARGET_MASQUERADE is not set
+          # CONFIG_MACVLAN is not set
           EOF
           scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" \
             "$RUNNER_TEMP/droidspaces.config" \
