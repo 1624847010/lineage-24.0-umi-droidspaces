@@ -13,6 +13,7 @@ jobs:
     env:
       KERNEL_COMMIT: 522f9953c10e67c3da5d036c8ae21fa9bd2b2202
       DROIDSPACES_COMMIT: 7a4822dc5996bec1d01eb2627960c41b1ed482a1
+      CLANG_COMMIT: 29182889399818f97baa65ea238c80e8117981eb
 
     steps:
       - name: Install build dependencies
@@ -20,22 +21,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential cpio dwarves flex libelf-dev libssl-dev rsync zstd
 
-      - name: Download the source, toolchain, and Droidspaces changes
+      - name: Download Android Clang r563880c
         shell: bash
         run: |
-          mkdir -p kernel clang diagnostics kernel-artifact
+          git init -q clang
+          git -C clang remote add origin https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C clang config remote.origin.promisor true
+          git -C clang config remote.origin.partialclonefilter blob:none
+          git -C clang fetch --depth=1 --filter=blob:none origin "$CLANG_COMMIT"
+          git -C clang sparse-checkout set clang-r563880c
+          git -C clang checkout --detach FETCH_HEAD
+          clang_bin="$GITHUB_WORKSPACE/clang/clang-r563880c/bin"
+          "$clang_bin/clang" --version
+          "$clang_bin/ld.lld" --version
+          echo "$clang_bin" >> "$GITHUB_PATH"
+
+      - name: Download the kernel source and Droidspaces changes
+        shell: bash
+        run: |
+          mkdir -p kernel diagnostics kernel-artifact
           git -C kernel init
           git -C kernel remote add origin https://github.com/gpablo1/android_kernel_xiaomi_sm8250_los.git
           git -C kernel fetch --depth=1 origin "$KERNEL_COMMIT"
           git -C kernel checkout --detach FETCH_HEAD
           # ReSukiSU derives its Manager version code from its Git history.
           git -C kernel submodule update --init
-          toolchain=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r563880c.tar.gz
-          curl --fail --location --retry 3 --output "$RUNNER_TEMP/clang.tar.gz" "$toolchain"
-          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C clang
-          rm "$RUNNER_TEMP/clang.tar.gz"
-          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
-
           docs="https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/$DROIDSPACES_COMMIT/Documentation"
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/kernel-config.md" "$docs/Kernel-Configuration.md"
           patch_base="$docs/resources/kernel-patches/non-GKI"
