@@ -28,8 +28,8 @@ jobs:
           git -C kernel remote add origin https://github.com/gpablo1/android_kernel_xiaomi_sm8250_los.git
           git -C kernel fetch --depth=1 origin "$KERNEL_COMMIT"
           git -C kernel checkout --detach FETCH_HEAD
-          # The tree sources the submodule's Kconfig even with KSU disabled.
-          git -C kernel submodule update --init --depth=1
+          # ReSukiSU derives its Manager version code from its Git history.
+          git -C kernel submodule update --init
           toolchain=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r563880c.tar.gz
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/clang.tar.gz" "$toolchain"
           tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C clang
@@ -46,12 +46,13 @@ jobs:
               "$patch_base/01.fix_kernel_panic_in_xt_qtaguid.patch"
           fi
 
-      - name: Build baseline and Droidspaces kernels
+      - name: Build baseline and Droidspaces with ReSukiSU
         shell: bash
         run: |
           exec > >(tee "$GITHUB_WORKSPACE/diagnostics/build.log") 2>&1
           clang --version
           git -C kernel rev-parse HEAD
+          git -C kernel/KernelSU rev-parse HEAD
           awk '
             /^### Step 1: The required options$/ { section = 1 }
             section && /^\x60\x60\x60makefile$/ { config = 1; next }
@@ -59,7 +60,7 @@ jobs:
             config { print }
           ' "$RUNNER_TEMP/kernel-config.md" > "$RUNNER_TEMP/droidspaces.config"
           grep -qx 'CONFIG_PID_NS=y' "$RUNNER_TEMP/droidspaces.config"
-          printf '# CONFIG_KSU is not set\n' > "$RUNNER_TEMP/root.config"
+          printf '# CONFIG_KSU is not set\n' > "$RUNNER_TEMP/baseline-root.config"
 
           output="$GITHUB_WORKSPACE/kernel-out"
           mkdir -p "$output"
@@ -70,10 +71,9 @@ jobs:
             arch/arm64/configs/vendor/debugfs.config
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config
             arch/arm64/configs/vendor/xiaomi/umi.config
-            "$RUNNER_TEMP/root.config"
           )
 
-          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}"
+          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" "$RUNNER_TEMP/baseline-root.config"
           "${build[@]}" olddefconfig
           grep -qx '# CONFIG_KSU is not set' "$output/.config"
           "${build[@]}" Image modules
@@ -87,15 +87,28 @@ jobs:
             git apply "$RUNNER_TEMP/xt_qtaguid.patch"
           fi
 
-          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" "$RUNNER_TEMP/droidspaces.config"
+          # Use the inline hooks already present in the maintainer's 4.19 tree.
+          cat > "$RUNNER_TEMP/resukisu.config" <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          # CONFIG_KSU_SUSFS_SUS_PATH is not set
+          # CONFIG_KSU_SUSFS_SUS_MOUNT is not set
+          # CONFIG_KSU_SUSFS_SUS_KSTAT is not set
+          # CONFIG_KSU_SUSFS_SPOOF_UNAME is not set
+          # CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set
+          # CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG is not set
+          # CONFIG_KSU_SUSFS_OPEN_REDIRECT is not set
+          # CONFIG_KSU_SUSFS_SUS_MAP is not set
+          EOF
+          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" \
+            "$RUNNER_TEMP/droidspaces.config" "$RUNNER_TEMP/resukisu.config"
           "${build[@]}" olddefconfig
-          for option in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS DEVTMPFS; do
+          for option in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS DEVTMPFS KSU KSU_SUSFS; do
             grep -qx "CONFIG_$option=y" "$output/.config" || {
-              echo "Missing Droidspaces option CONFIG_$option=y"
+              echo "Missing kernel option CONFIG_$option=y"
               exit 1
             }
           done
-          grep -qx '# CONFIG_KSU is not set' "$output/.config"
           "${build[@]}" Image modules
           cp "$output/.config" "$GITHUB_WORKSPACE/diagnostics/droidspaces.config"
           cp "$output/Module.symvers" "$GITHUB_WORKSPACE/diagnostics/droidspaces.Module.symvers"
@@ -126,6 +139,6 @@ jobs:
       - name: Upload the compiled kernel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: umi-droidspaces-kernel-image
+          name: umi-droidspaces-resukisu-kernel-image
           path: kernel-artifact/
           if-no-files-found: error
