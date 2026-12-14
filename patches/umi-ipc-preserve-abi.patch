@@ -1,0 +1,307 @@
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1126,10 +1126,6 @@
+ 
+ 	struct nameidata		*nameidata;
+ 
+-#ifdef CONFIG_SYSVIPC
+-	struct sysv_sem			sysvsem;
+-	struct sysv_shm			sysvshm;
+-#endif
+ #ifdef CONFIG_DETECT_HUNG_TASK
+ 	/* hung task detection */
+ 	unsigned long			last_switch_count;
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -21,10 +21,6 @@
+ #endif
+ #ifdef CONFIG_EPOLL
+ 	atomic_long_t epoll_watches; /* The number of file descriptors currently watched */
+-#endif
+-#ifdef CONFIG_POSIX_MQUEUE
+-	/* protected by mq_lock	*/
+-	unsigned long mq_bytes;	/* How many bytes can be allocated to mqueue? */
+ #endif
+ 	unsigned long locked_shm; /* How many pages of mlocked shm ? */
+ 	unsigned long unix_inflight;	/* How many files in flight in unix sockets */
+@@ -64,5 +60,8 @@
+ 	return u;
+ }
+ extern void free_uid(struct user_struct *);
++#ifdef CONFIG_POSIX_MQUEUE
++unsigned long *user_mqueue_bytes(struct user_struct *user);
++#endif
+ 
+ #endif /* _LINUX_SCHED_USER_H */
+--- a/include/linux/shm.h
++++ b/include/linux/shm.h
+@@ -18,7 +18,7 @@
+ 	      unsigned long shmlba);
+ bool is_file_shm_hugepages(struct file *file);
+ void exit_shm(struct task_struct *task);
+-#define shm_init_task(task) INIT_LIST_HEAD(&(task)->sysvshm.shm_clist)
++void shm_init_task(struct task_struct *task);
+ #else
+ struct sysv_shm {
+ 	/* empty */
+--- /dev/null
++++ b/include/linux/sysvipc_task.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SYSVIPC_TASK_H
++#define _LINUX_SYSVIPC_TASK_H
++
++#include <linux/sem.h>
++#include <linux/shm.h>
++
++struct task_struct;
++
++struct sysvipc_task_state {
++	struct sysv_sem sem;
++	struct sysv_shm shm;
++};
++
++struct sysvipc_task_state *sysvipc_task(struct task_struct *task);
++
++#endif /* _LINUX_SYSVIPC_TASK_H */
+--- a/ipc/mqueue.c
++++ b/ipc/mqueue.c
+@@ -241,6 +241,7 @@
+ 	if (S_ISREG(mode)) {
+ 		struct mqueue_inode_info *info;
+ 		unsigned long mq_bytes, mq_treesize;
++		unsigned long *user_bytes;
+ 
+ 		inode->i_fop = &mqueue_file_operations;
+ 		inode->i_size = FILENT_SIZE;
+@@ -302,15 +303,16 @@
+ 		if (mq_bytes + mq_treesize < mq_bytes)
+ 			goto out_inode;
+ 		mq_bytes += mq_treesize;
++		user_bytes = user_mqueue_bytes(u);
+ 		spin_lock(&mq_lock);
+-		if (u->mq_bytes + mq_bytes < u->mq_bytes ||
+-		    u->mq_bytes + mq_bytes > rlimit(RLIMIT_MSGQUEUE)) {
++		if (*user_bytes + mq_bytes < *user_bytes ||
++		    *user_bytes + mq_bytes > rlimit(RLIMIT_MSGQUEUE)) {
+ 			spin_unlock(&mq_lock);
+ 			/* mqueue_evict_inode() releases info->messages */
+ 			ret = -EMFILE;
+ 			goto out_inode;
+ 		}
+-		u->mq_bytes += mq_bytes;
++		*user_bytes += mq_bytes;
+ 		spin_unlock(&mq_lock);
+ 
+ 		/* all is ok */
+@@ -470,7 +472,7 @@
+ 					  info->attr.mq_msgsize);
+ 
+ 		spin_lock(&mq_lock);
+-		user->mq_bytes -= mq_bytes;
++		*user_mqueue_bytes(user) -= mq_bytes;
+ 		/*
+ 		 * get_ns_from_inode() ensures that the
+ 		 * (ipc_ns = sb->s_fs_info) is either a valid ipc_ns
+--- a/ipc/sem.c
++++ b/ipc/sem.c
+@@ -84,6 +84,7 @@
+ #include <linux/rwsem.h>
+ #include <linux/nsproxy.h>
+ #include <linux/ipc_namespace.h>
++#include <linux/sysvipc_task.h>
+ #include <linux/sched/wake_q.h>
+ #include <linux/nospec.h>
+ #include <linux/rhashtable.h>
+@@ -1811,7 +1812,7 @@
+ {
+ 	struct sem_undo_list *undo_list;
+ 
+-	undo_list = current->sysvsem.undo_list;
++	undo_list = sysvipc_task(current)->sem.undo_list;
+ 	if (!undo_list) {
+ 		undo_list = kzalloc(sizeof(*undo_list), GFP_KERNEL_ACCOUNT);
+ 		if (undo_list == NULL)
+@@ -1820,7 +1821,7 @@
+ 		refcount_set(&undo_list->refcnt, 1);
+ 		INIT_LIST_HEAD(&undo_list->list_proc);
+ 
+-		current->sysvsem.undo_list = undo_list;
++		sysvipc_task(current)->sem.undo_list = undo_list;
+ 	}
+ 	*undo_listp = undo_list;
+ 	return 0;
+@@ -2255,9 +2256,9 @@
+ 		if (error)
+ 			return error;
+ 		refcount_inc(&undo_list->refcnt);
+-		tsk->sysvsem.undo_list = undo_list;
++		sysvipc_task(tsk)->sem.undo_list = undo_list;
+ 	} else
+-		tsk->sysvsem.undo_list = NULL;
++		sysvipc_task(tsk)->sem.undo_list = NULL;
+ 
+ 	return 0;
+ }
+@@ -2278,10 +2279,10 @@
+ {
+ 	struct sem_undo_list *ulp;
+ 
+-	ulp = tsk->sysvsem.undo_list;
++	ulp = sysvipc_task(tsk)->sem.undo_list;
+ 	if (!ulp)
+ 		return;
+-	tsk->sysvsem.undo_list = NULL;
++	sysvipc_task(tsk)->sem.undo_list = NULL;
+ 
+ 	if (!refcount_dec_and_test(&ulp->refcnt))
+ 		return;
+--- a/ipc/shm.c
++++ b/ipc/shm.c
+@@ -29,6 +29,7 @@
+ #include <linux/mm.h>
+ #include <linux/hugetlb.h>
+ #include <linux/shm.h>
++#include <linux/sysvipc_task.h>
+ #include <linux/init.h>
+ #include <linux/file.h>
+ #include <linux/mman.h>
+@@ -426,6 +427,11 @@
+ }
+ 
+ /* Locking assumes this will only be called with task == current */
++void shm_init_task(struct task_struct *task)
++{
++	INIT_LIST_HEAD(&sysvipc_task(task)->shm.shm_clist);
++}
++
+ void exit_shm(struct task_struct *task)
+ {
+ 	for (;;) {
+@@ -434,12 +440,12 @@
+ 
+ 		task_lock(task);
+ 
+-		if (list_empty(&task->sysvshm.shm_clist)) {
++		if (list_empty(&sysvipc_task(task)->shm.shm_clist)) {
+ 			task_unlock(task);
+ 			break;
+ 		}
+ 
+-		shp = list_first_entry(&task->sysvshm.shm_clist, struct shmid_kernel,
++		shp = list_first_entry(&sysvipc_task(task)->shm.shm_clist, struct shmid_kernel,
+ 				shm_clist);
+ 
+ 		/*
+@@ -778,7 +784,7 @@
+ 	shp->ns = ns;
+ 
+ 	task_lock(current);
+-	list_add(&shp->shm_clist, &current->sysvshm.shm_clist);
++	list_add(&shp->shm_clist, &sysvipc_task(current)->shm.shm_clist);
+ 	task_unlock(current);
+ 
+ 	/*
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -32,6 +32,7 @@
+ #include <linux/personality.h>
+ #include <linux/mempolicy.h>
+ #include <linux/sem.h>
++#include <linux/sysvipc_task.h>
+ #include <linux/file.h>
+ #include <linux/fdtable.h>
+ #include <linux/iocontext.h>
+@@ -153,6 +154,28 @@
+ {
+ }
+ 
++#ifdef CONFIG_SYSVIPC
++/* Keep IPC data outside the task_struct layout used by vendor modules. */
++#ifdef CONFIG_ARCH_TASK_STRUCT_ALLOCATOR
++#error "SysV IPC task state requires the generic task slab"
++#endif
++static struct sysvipc_task_state init_ipc_state = {
++	.shm.shm_clist = LIST_HEAD_INIT(init_ipc_state.shm.shm_clist),
++};
++
++static size_t sysvipc_task_offset(void)
++{
++	return ALIGN(arch_task_struct_size, __alignof__(struct sysvipc_task_state));
++}
++
++struct sysvipc_task_state *sysvipc_task(struct task_struct *task)
++{
++	if (task == &init_task)
++		return &init_ipc_state;
++	return (void *)((char *)task + sysvipc_task_offset());
++}
++#endif
++
+ #ifndef CONFIG_ARCH_TASK_STRUCT_ALLOCATOR
+ static struct kmem_cache *task_struct_cachep;
+ 
+@@ -766,7 +789,12 @@
+ 	/* create a slab on which task_structs can be allocated */
+ 	task_struct_whitelist(&useroffset, &usersize);
+ 	task_struct_cachep = kmem_cache_create_usercopy("task_struct",
+-			arch_task_struct_size, align,
++#ifdef CONFIG_SYSVIPC
++			sysvipc_task_offset() + sizeof(struct sysvipc_task_state),
++#else
++			arch_task_struct_size,
++#endif
++			align,
+ 			SLAB_PANIC|SLAB_ACCOUNT,
+ 			useroffset, usersize, NULL);
+ #endif
+@@ -830,6 +858,9 @@
+ 	stack_vm_area = task_stack_vm_area(tsk);
+ 
+ 	err = arch_dup_task_struct(tsk, orig);
++#ifdef CONFIG_SYSVIPC
++	sysvipc_task(tsk)->sem.undo_list = NULL;
++#endif
+ 
+ 	/*
+ 	 * arch_dup_task_struct() clobbers the stack-related fields.  Make
+--- a/kernel/user.c
++++ b/kernel/user.c
+@@ -95,6 +95,23 @@
+  */
+ static DEFINE_SPINLOCK(uidhash_lock);
+ 
++#ifdef CONFIG_POSIX_MQUEUE
++/* Keep message queue accounting outside the vendor-visible user_struct. */
++struct mqueue_user {
++	struct user_struct user;
++	unsigned long bytes;
++};
++
++static unsigned long root_mqueue_bytes;
++
++unsigned long *user_mqueue_bytes(struct user_struct *user)
++{
++	if (user == &root_user)
++		return &root_mqueue_bytes;
++	return &container_of(user, struct mqueue_user, user)->bytes;
++}
++#endif
++
+ /* root_user.__count is 1, for init task cred */
+ struct user_struct root_user = {
+ 	.__count	= REFCOUNT_INIT(1),
+@@ -221,7 +238,12 @@
+ {
+ 	int n;
+ 
+-	uid_cachep = kmem_cache_create("uid_cache", sizeof(struct user_struct),
++	uid_cachep = kmem_cache_create("uid_cache",
++#ifdef CONFIG_POSIX_MQUEUE
++			sizeof(struct mqueue_user),
++#else
++			sizeof(struct user_struct),
++#endif
+ 			0, SLAB_HWCACHE_ALIGN|SLAB_PANIC, NULL);
+ 
+ 	for(n = 0; n < UIDHASH_SZ; ++n)

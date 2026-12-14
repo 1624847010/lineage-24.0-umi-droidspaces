@@ -16,6 +16,11 @@ jobs:
       CLANG_COMMIT: 29182889399818f97baa65ea238c80e8117981eb
 
     steps:
+      - name: Check out the compatibility patch and ROM module manifest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -56,7 +61,7 @@ jobs:
               "$patch_base/01.fix_kernel_panic_in_xt_qtaguid.patch"
           fi
 
-      - name: Build baseline and Droidspaces with ReSukiSU
+      - name: Build Droidspaces with ReSukiSU
         shell: bash
         run: |
           exec > >(tee "$GITHUB_WORKSPACE/diagnostics/build.log") 2>&1
@@ -70,12 +75,11 @@ jobs:
             config { print }
           ' "$RUNNER_TEMP/kernel-config.md" > "$RUNNER_TEMP/droidspaces.config"
           grep -qx 'CONFIG_PID_NS=y' "$RUNNER_TEMP/droidspaces.config"
-          printf '# CONFIG_KSU is not set\n' > "$RUNNER_TEMP/baseline-root.config"
 
           output="$GITHUB_WORKSPACE/kernel-out"
           mkdir -p "$output"
           cd kernel
-          build=(make "-j$(nproc)" "O=$output" ARCH=arm64 LLVM=1 LLVM_IAS=1)
+          build=(make "-j$(nproc)" "O=$output" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION=)
           configs=(
             arch/arm64/configs/vendor/kona-perf_defconfig
             arch/arm64/configs/vendor/debugfs.config
@@ -83,13 +87,9 @@ jobs:
             arch/arm64/configs/vendor/xiaomi/umi.config
           )
 
-          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" "$RUNNER_TEMP/baseline-root.config"
-          "${build[@]}" olddefconfig
-          grep -qx '# CONFIG_KSU is not set' "$output/.config"
-          "${build[@]}" Image modules
-          cp "$output/.config" "$GITHUB_WORKSPACE/diagnostics/baseline.config"
-          cp "$output/Module.symvers" "$GITHUB_WORKSPACE/diagnostics/baseline.Module.symvers"
-
+          ipc_patch="$GITHUB_WORKSPACE/patches/umi-ipc-preserve-abi.patch"
+          git apply --check "$ipc_patch"
+          git apply "$ipc_patch"
           git apply --check "$RUNNER_TEMP/cgroup.patch"
           git apply "$RUNNER_TEMP/cgroup.patch"
           if [[ -f "$RUNNER_TEMP/xt_qtaguid.patch" ]]; then
@@ -97,23 +97,21 @@ jobs:
             git apply "$RUNNER_TEMP/xt_qtaguid.patch"
           fi
 
-          # Use the inline hooks already present in the maintainer's 4.19 tree.
-          cat > "$RUNNER_TEMP/resukisu.config" <<'EOF'
-          CONFIG_KSU=y
-          CONFIG_KSU_SUSFS=y
-          # CONFIG_KSU_SUSFS_SUS_PATH is not set
-          # CONFIG_KSU_SUSFS_SUS_MOUNT is not set
-          # CONFIG_KSU_SUSFS_SUS_KSTAT is not set
-          # CONFIG_KSU_SUSFS_SPOOF_UNAME is not set
-          # CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set
-          # CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG is not set
-          # CONFIG_KSU_SUSFS_OPEN_REDIRECT is not set
-          # CONFIG_KSU_SUSFS_SUS_MAP is not set
+          # Keep the stock scheduler and cgroup controller layout.
+          cat > "$RUNNER_TEMP/abi.config" <<'EOF'
+          # CONFIG_LOCALVERSION_AUTO is not set
+          # CONFIG_CFS_BANDWIDTH is not set
+          # CONFIG_CGROUP_PIDS is not set
+          # CONFIG_CGROUP_DEVICE is not set
+          # CONFIG_CGROUP_NET_PRIO is not set
+          # CONFIG_USER_NS is not set
           EOF
           scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" \
-            "$RUNNER_TEMP/droidspaces.config" "$RUNNER_TEMP/resukisu.config"
+            "$RUNNER_TEMP/droidspaces.config" \
+            arch/arm64/configs/vendor/xiaomi/umi-resukisu.config \
+            "$RUNNER_TEMP/abi.config"
           "${build[@]}" olddefconfig
-          for option in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS DEVTMPFS KSU KSU_SUSFS; do
+          for option in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS DEVTMPFS KSU KSU_MANUAL_HOOK MODVERSIONS; do
             grep -qx "CONFIG_$option=y" "$output/.config" || {
               echo "Missing kernel option CONFIG_$option=y"
               exit 1
@@ -124,17 +122,9 @@ jobs:
           cp "$output/Module.symvers" "$GITHUB_WORKSPACE/diagnostics/droidspaces.Module.symvers"
 
           cd "$GITHUB_WORKSPACE"
-          for variant in baseline droidspaces; do
-            awk '{print $2, $1}' "diagnostics/$variant.Module.symvers" | LC_ALL=C sort > "diagnostics/$variant-crcs.txt"
-          done
-          diff_status=0
-          diff -u diagnostics/baseline-crcs.txt diagnostics/droidspaces-crcs.txt > diagnostics/symbol-crcs.diff || diff_status=$?
-          if (( diff_status > 1 )); then
-            exit "$diff_status"
-          fi
-          if (( diff_status == 1 )); then
-            echo 'Exported symbols or CRCs changed. Check the installed ROM vendor modules before flashing.'
-          fi
+          python3 verify-vendor-module-abi.py vendor-module-abi.json \
+            "$output/Module.symvers" "$output/include/config/kernel.release" \
+            | tee diagnostics/vendor-module-abi.txt
           cp "$output/arch/arm64/boot/Image" kernel-artifact/Image
           (cd kernel-artifact && sha256sum Image > SHA256SUMS)
 
