@@ -1,0 +1,131 @@
+name: Build umi kernel for Droidspaces
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      KERNEL_COMMIT: 522f9953c10e67c3da5d036c8ae21fa9bd2b2202
+      DROIDSPACES_COMMIT: 7a4822dc5996bec1d01eb2627960c41b1ed482a1
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio dwarves flex libelf-dev libssl-dev rsync zstd
+
+      - name: Download the source, toolchain, and Droidspaces changes
+        shell: bash
+        run: |
+          mkdir -p kernel clang diagnostics kernel-artifact
+          git -C kernel init
+          git -C kernel remote add origin https://github.com/gpablo1/android_kernel_xiaomi_sm8250_los.git
+          git -C kernel fetch --depth=1 origin "$KERNEL_COMMIT"
+          git -C kernel checkout --detach FETCH_HEAD
+          # The tree sources the submodule's Kconfig even with KSU disabled.
+          git -C kernel submodule update --init --depth=1
+          toolchain=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r563880c.tar.gz
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/clang.tar.gz" "$toolchain"
+          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C clang
+          rm "$RUNNER_TEMP/clang.tar.gz"
+          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+
+          docs="https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/$DROIDSPACES_COMMIT/Documentation"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/kernel-config.md" "$docs/Kernel-Configuration.md"
+          patch_base="$docs/resources/kernel-patches/non-GKI"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/cgroup.patch" \
+            "$patch_base/02.fix_restore%20cgroup%20file%20prefix%20handling%20.patch"
+          if [[ -f kernel/net/netfilter/xt_qtaguid.c ]]; then
+            curl --fail --location --retry 3 --output "$RUNNER_TEMP/xt_qtaguid.patch" \
+              "$patch_base/01.fix_kernel_panic_in_xt_qtaguid.patch"
+          fi
+
+      - name: Build baseline and Droidspaces kernels
+        shell: bash
+        run: |
+          exec > >(tee "$GITHUB_WORKSPACE/diagnostics/build.log") 2>&1
+          clang --version
+          git -C kernel rev-parse HEAD
+          awk '
+            /^### Step 1: The required options$/ { section = 1 }
+            section && /^\x60\x60\x60makefile$/ { config = 1; next }
+            config && /^\x60\x60\x60$/ { exit }
+            config { print }
+          ' "$RUNNER_TEMP/kernel-config.md" > "$RUNNER_TEMP/droidspaces.config"
+          grep -qx 'CONFIG_PID_NS=y' "$RUNNER_TEMP/droidspaces.config"
+          printf '# CONFIG_KSU is not set\n' > "$RUNNER_TEMP/root.config"
+
+          output="$GITHUB_WORKSPACE/kernel-out"
+          mkdir -p "$output"
+          cd kernel
+          build=(make "-j$(nproc)" "O=$output" ARCH=arm64 LLVM=1 LLVM_IAS=1)
+          configs=(
+            arch/arm64/configs/vendor/kona-perf_defconfig
+            arch/arm64/configs/vendor/debugfs.config
+            arch/arm64/configs/vendor/xiaomi/sm8250-common.config
+            arch/arm64/configs/vendor/xiaomi/umi.config
+            "$RUNNER_TEMP/root.config"
+          )
+
+          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}"
+          "${build[@]}" olddefconfig
+          grep -qx '# CONFIG_KSU is not set' "$output/.config"
+          "${build[@]}" Image modules
+          cp "$output/.config" "$GITHUB_WORKSPACE/diagnostics/baseline.config"
+          cp "$output/Module.symvers" "$GITHUB_WORKSPACE/diagnostics/baseline.Module.symvers"
+
+          git apply --check "$RUNNER_TEMP/cgroup.patch"
+          git apply "$RUNNER_TEMP/cgroup.patch"
+          if [[ -f "$RUNNER_TEMP/xt_qtaguid.patch" ]]; then
+            git apply --check "$RUNNER_TEMP/xt_qtaguid.patch"
+            git apply "$RUNNER_TEMP/xt_qtaguid.patch"
+          fi
+
+          scripts/kconfig/merge_config.sh -m -O "$output" "${configs[@]}" "$RUNNER_TEMP/droidspaces.config"
+          "${build[@]}" olddefconfig
+          for option in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS DEVTMPFS; do
+            grep -qx "CONFIG_$option=y" "$output/.config" || {
+              echo "Missing Droidspaces option CONFIG_$option=y"
+              exit 1
+            }
+          done
+          grep -qx '# CONFIG_KSU is not set' "$output/.config"
+          "${build[@]}" Image modules
+          cp "$output/.config" "$GITHUB_WORKSPACE/diagnostics/droidspaces.config"
+          cp "$output/Module.symvers" "$GITHUB_WORKSPACE/diagnostics/droidspaces.Module.symvers"
+
+          cd "$GITHUB_WORKSPACE"
+          for variant in baseline droidspaces; do
+            awk '{print $2, $1}' "diagnostics/$variant.Module.symvers" | LC_ALL=C sort > "diagnostics/$variant-crcs.txt"
+          done
+          diff_status=0
+          diff -u diagnostics/baseline-crcs.txt diagnostics/droidspaces-crcs.txt > diagnostics/symbol-crcs.diff || diff_status=$?
+          if (( diff_status > 1 )); then
+            exit "$diff_status"
+          fi
+          if (( diff_status == 1 )); then
+            echo 'Exported symbols or CRCs changed. Check the installed ROM vendor modules before flashing.'
+          fi
+          cp "$output/arch/arm64/boot/Image" kernel-artifact/Image
+          (cd kernel-artifact && sha256sum Image > SHA256SUMS)
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: umi-kernel-diagnostics
+          path: diagnostics/
+          if-no-files-found: ignore
+
+      - name: Upload the compiled kernel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: umi-droidspaces-kernel-image
+          path: kernel-artifact/
+          if-no-files-found: error
